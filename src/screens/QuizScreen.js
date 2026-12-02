@@ -16,6 +16,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Speech from 'expo-speech';
 import api from '../services/api';
+import SentencePump from './SentencePump';
 import syncManager from '../services/syncManager';
 import COLORS from '../theme/colors';
 import {
@@ -25,6 +26,11 @@ import {
   getQualityLabel,
   formatNextReview,
 } from '../services/sm2Algorithm';
+
+const DAILY_TARGET = 60; // word-quiz questions a day, same as Daily Sentences
+const DAY_MS = 24 * 60 * 60 * 1000;
+// "I know this": the card isn't asked until skipUntil, then comes back once as a check.
+const isSkipped = (quizData) => Boolean(quizData?.skipUntil && quizData.skipUntil > Date.now());
 
 // Update streak function (ported from website)
 function updateStreak(progressData) {
@@ -194,6 +200,7 @@ const QuizScreen = React.memo(() => {
   const [feedbackMessage, setFeedbackMessage] = useState(null); // Show feedback after rating
   const [dueCount, setDueCount] = useState(0); // Count of due review cards
   const [practiceMode, setPracticeMode] = useState(false); // FIX 3: Practice mode bypasses "reviewed today" filter
+  const [doneBefore, setDoneBefore] = useState(0); // questions answered today before this session
   const answeredInSessionRef = useRef(new Set()); // Track words that passed (quality >= 3)
   const learningQueueRef = useRef([]); // Anki-style learning queue for failed cards
   // learningQueueRef format: [{ word, item, step, cardsUntilReview }, ...]
@@ -529,6 +536,7 @@ const QuizScreen = React.memo(() => {
         if (!quizData || !quizData.nextReview) {
           return { ...item, category: 'new', dueStatus: 'new' };
         }
+        if (isSkipped(quizData)) return { ...item, category: 'not-due', dueStatus: 'future' };
 
         const nextReview = quizData.nextReview;
 
@@ -595,6 +603,12 @@ const QuizScreen = React.memo(() => {
       );
 
       const reviewedTodayCount = categorized.filter(item => item.category === 'reviewed-today').length;
+      // Every card answered today in this mode, due again or not: the start of the "x / 60 today" counter.
+      const answeredToday = categorized.filter(({ quizData: q }) => {
+        const last = mode === 'audio' ? q?.lastReviewedAudio : mode === 'sentences' ? q?.lastReviewedSentence : (q?.lastReviewedWord || q?.lastReviewed);
+        return last && last >= todayStart;
+      }).length;
+      setDoneBefore(answeredToday);
       const notDueCount = categorized.filter(item => item.category === 'not-due').length;
 
       console.log('[QUIZ] 📅 Anki-style filtering:', {
@@ -718,6 +732,9 @@ const QuizScreen = React.memo(() => {
       total: score.total + 1,
     };
     setScore(newScore);
+    if (quizMode !== 'sentences' && doneBefore + newScore.total === DAILY_TARGET) {
+      Alert.alert('🎯 60 done today', 'Daily target reached. Keep going as long as you like, or tap ✕ to finish.');
+    }
 
     // Save quiz result locally
     try {
@@ -898,80 +915,7 @@ const QuizScreen = React.memo(() => {
             setQuiz(newQuiz);
           }
 
-          // Find next unanswered question in the quiz array
-          let nextIndex = currentIndex + 1;
-          while (nextIndex < newQuiz.length && answeredInSessionRef.current.has(newQuiz[nextIndex].word)) {
-            console.log('[QUIZ] ⏩ Skipping already answered:', newQuiz[nextIndex].word);
-            nextIndex++;
-          }
-
-          if (nextIndex < newQuiz.length) {
-            console.log('[QUIZ] ⏭️ Moving to next question:', nextIndex);
-
-            // Clear feedback AFTER calculating next index to prevent flashing
-            setFeedbackMessage(null);
-            setCurrentIndex(nextIndex);
-
-            // Auto-play audio for next question in audio mode
-            if (quizMode === 'audio') {
-              setTimeout(() => {
-                speakChinese(newQuiz[nextIndex].word);
-              }, 300);
-            }
-          } else {
-            // End of current batch - check if there are learning cards left
-            if (learningQueueRef.current.length > 0) {
-              console.log('[QUIZ] 📚 Still', learningQueueRef.current.length, 'cards in learning queue - loading more');
-              // Load more questions to create space for learning cards
-              const hasMore = await loadNextBatch();
-              if (!hasMore && learningQueueRef.current.length > 0) {
-                // No more new cards but still have learning cards - force insert them
-                console.log('[QUIZ] ⚠️ No more new cards - force inserting remaining learning cards');
-                const remainingLearning = learningQueueRef.current.map(l => l.item);
-                setQuiz([...newQuiz, ...remainingLearning]);
-                learningQueueRef.current = []; // Clear learning queue
-                setFeedbackMessage(null);
-                setCurrentIndex(currentIndex + 1);
-                return;
-              }
-            }
-
-            // Try to load more questions
-            const hasMore = await loadNextBatch();
-            if (hasMore) {
-              // Find first unanswered in new batch
-              nextIndex = currentIndex + 1;
-              while (nextIndex < quiz.length && answeredInSessionRef.current.has(quiz[nextIndex].word)) {
-                nextIndex++;
-              }
-
-              if (nextIndex < quiz.length) {
-                // IMPORTANT: Reset revealed BEFORE changing index
-                setRevealed(false);
-                setFeedbackMessage(null);
-                setCurrentIndex(nextIndex);
-
-                // Auto-play audio for next question in audio mode
-                if (quizMode === 'audio') {
-                  setTimeout(() => {
-                    speakChinese(quiz[nextIndex].word);
-                  }, 300);
-                }
-              } else {
-                // No unanswered items available
-                finishQuiz(newScore);
-              }
-            } else {
-              // FIX 2: Check learning queue before showing "all caught up"
-              if (learningQueueRef.current.length > 0) {
-                // Still have learning cards - don't finish yet
-                console.log('[QUIZ] ⚠️ Still have learning cards, continuing...');
-                return;
-              }
-              // No more items available, finish quiz
-              finishQuiz(newScore);
-            }
-          }
+          await goToNextQuestion(newQuiz, newScore);
         };
         advanceToNext();
       }, 2000); // Show feedback for 2 seconds
@@ -980,7 +924,38 @@ const QuizScreen = React.memo(() => {
     }
   };
 
-  const loadNextBatch = async () => {
+  // Returns `base` plus the next batch of questions (null when nothing is left). Callers use the returned
+  // array: `quiz` state isn't updated until the next render, which made the quiz end after 10 questions.
+  // "I know this": not asked again for `months`, then once more as a check (graded like any review).
+  const skipWord = async (months) => {
+    const item = quiz[currentIndex];
+    if (!item || item.type === 'sentence') return;
+    const cached = await AsyncStorage.getItem('@progress');
+    const progressData = cached ? JSON.parse(cached) : { characterProgress: {}, compoundProgress: {} };
+    const now = Date.now();
+    const until = now + months * 30 * DAY_MS;
+    const update = (old) => ({ ...(old || {}), nextReview: until, skipUntil: until, interval: months * 30, lastReviewed: now, lastReviewedWord: now });
+    if (item.type === 'character') {
+      progressData.characterProgress = progressData.characterProgress || {};
+      const entry = (progressData.characterProgress[item.word] = progressData.characterProgress[item.word] || { known: true });
+      entry.quizScore = update(entry.quizScore);
+    } else {
+      progressData.compoundProgress = progressData.compoundProgress || {};
+      const entry = (progressData.compoundProgress[item.char] = progressData.compoundProgress[item.char] || { known: [], quizScores: {} });
+      entry.quizScores = entry.quizScores || {};
+      entry.quizScores[item.word] = update(entry.quizScores[item.word]);
+    }
+    await AsyncStorage.setItem('@progress', JSON.stringify(progressData));
+    await syncManager.queueAction({ type: 'SAVE_PROGRESS', data: progressData });
+    answeredInSessionRef.current.add(item.word);
+    learningQueueRef.current = learningQueueRef.current.filter((l) => l.word !== item.word);
+    const newScore = { correct: score.correct + 1, total: score.total + 1 };
+    setScore(newScore);
+    if (Platform.OS === 'android') ToastAndroid.show(`${item.word}: skipped for ${months} month${months > 1 ? 's' : ''}`, ToastAndroid.SHORT);
+    await goToNextQuestion(quiz, newScore);
+  };
+
+  const loadNextBatch = async (base) => {
     try {
       console.log('[QUIZ] Loading next batch of questions...');
 
@@ -1050,6 +1025,8 @@ const QuizScreen = React.memo(() => {
         if (!quizData || !quizData.nextReview) {
           return true;
         }
+        if (isSkipped(quizData)) return false; // "I know this": skipped for months, even in practice
+        if (practiceMode) return true; // "Practice anyway": everything not yet asked this session
 
         const nextReview = quizData.nextReview;
         const lastReviewed = quizData.lastReviewed;
@@ -1069,8 +1046,8 @@ const QuizScreen = React.memo(() => {
       });
 
       // Filter out items already in current quiz array
-      const currentWords = quiz.map(item => item.word);
-      const eligibleItems = dueItems.filter(item => !currentWords.includes(item.word));
+      const currentWords = new Set(base.map(item => item.word));
+      const eligibleItems = dueItems.filter(item => !currentWords.has(item.word) && !answeredInSessionRef.current.has(item.word));
 
       // Count types in each stage
       const quizCharCount = quizItems.filter(i => i.type === 'character').length;
@@ -1087,23 +1064,13 @@ const QuizScreen = React.memo(() => {
         dueBreakdown: `${dueCharCount} chars + ${dueCompCount} compounds`,
         eligible: eligibleItems.length,
         eligibleBreakdown: `${eligCharCount} chars + ${eligCompCount} compounds`,
-        currentQuizSize: quiz.length
+        currentQuizSize: base.length
       });
 
       // ALWAYS use eligibleItems (never show words already in quiz)
       if (eligibleItems.length === 0) {
         console.log('[QUIZ] ✅ No more due items available - all caught up!');
-
-        // Finish quiz with current score - user has completed all reviews
-        Alert.alert(
-          '🎉 All Reviews Complete!',
-          `Excellent work! You've finished all your reviews for today.\n\n` +
-          `Come back tomorrow for more practice!`,
-          [{ text: 'Done', onPress: () => {
-            // TODO: Navigate back to home or show completion screen
-          }}]
-        );
-        return false;
+        return null; // finishQuiz shows the summary
       }
 
       // Prioritize and select next batch
@@ -1117,20 +1084,50 @@ const QuizScreen = React.memo(() => {
       // This prevents words from repeating within the same quiz session
       // answeredInSessionRef is only cleared when starting a completely new session
 
-      // Append to current quiz
-      setQuiz(prev => [...prev, ...nextBatch]);
-
       // Update session totalItems
-      if (progressData.statistics.currentSession) {
+      if (progressData.statistics?.currentSession) {
         progressData.statistics.currentSession.totalItems += nextBatch.length;
         await AsyncStorage.setItem('@progress', JSON.stringify(progressData));
       }
 
-      return true;
+      return [...base, ...nextBatch];
     } catch (error) {
       console.error('[QUIZ] Error loading next batch:', error);
-      return false;
+      return null;
     }
+  };
+
+  // Moves to the first question after currentIndex not answered this session, loading more when the list
+  // runs out; finishes when nothing is left. Shared by the auto-advance and the "tap to continue" skip.
+  const goToNextQuestion = async (list, scoreForFinish) => {
+    const firstOpen = (arr) => {
+      let i = currentIndex + 1;
+      while (i < arr.length && answeredInSessionRef.current.has(arr[i].word)) i++;
+      return i < arr.length ? i : -1;
+    };
+    let arr = list;
+    let next = firstOpen(arr);
+    if (next < 0) {
+      const grown = await loadNextBatch(arr);
+      if (grown) {
+        arr = grown;
+        next = firstOpen(arr);
+      } else if (learningQueueRef.current.length > 0) {
+        // Nothing new left, but cards you got wrong are waiting: ask them now.
+        arr = [...arr, ...learningQueueRef.current.map(l => l.item)];
+        learningQueueRef.current = [];
+        next = currentIndex + 1;
+      }
+    }
+    if (next < 0) {
+      finishQuiz(scoreForFinish);
+      return;
+    }
+    if (arr !== quiz) setQuiz(arr);
+    setRevealed(false);
+    setFeedbackMessage(null);
+    setCurrentIndex(next);
+    if (quizMode === 'audio') setTimeout(() => speakChinese(arr[next].word), 300);
   };
 
   const finishQuiz = async (finalScoreObj) => {
@@ -1293,6 +1290,10 @@ const QuizScreen = React.memo(() => {
     );
   };
 
+  if (quizMode === 'pump') {
+    return <SentencePump onExit={() => setQuizMode(null)} />;
+  }
+
   // Quiz mode selection
   if (!quizMode) {
     return (
@@ -1323,11 +1324,11 @@ const QuizScreen = React.memo(() => {
 
           <TouchableOpacity
             style={styles.modeButton}
-            onPress={() => startSentenceQuiz()}
+            onPress={() => setQuizMode('pump')}
           >
             <Text style={styles.modeIcon}>💬</Text>
-            <Text style={styles.modeTitle}>Sentence Quiz</Text>
-            <Text style={styles.modeDesc}>Practice with example sentences</Text>
+            <Text style={styles.modeTitle}>Daily Sentences</Text>
+            <Text style={styles.modeDesc}>60 sentences a day, 10 new words — tap words to mark them</Text>
           </TouchableOpacity>
         </View>
 
@@ -1386,7 +1387,11 @@ const QuizScreen = React.memo(() => {
           <TouchableOpacity onPress={quitQuiz} style={styles.quitButton}>
             <Text style={styles.quitButtonText}>✕</Text>
           </TouchableOpacity>
-          <Text style={styles.questionNumber}>Question {score.total + 1}</Text>
+          {isSentenceMode
+            ? <Text style={styles.questionNumber}>Question {score.total + 1}</Text>
+            : <Text style={[styles.questionNumber, doneBefore + score.total >= DAILY_TARGET && { color: COLORS.success || '#16a34a' }]}>
+                {doneBefore + score.total} / {DAILY_TARGET} today
+              </Text>}
         </View>
         <Image
           source={require('../../assets/logo-icon-only.png')}
@@ -1537,56 +1542,8 @@ const QuizScreen = React.memo(() => {
             style={styles.feedbackContainer}
             onPress={() => {
               const skipToNext = async () => {
-                console.log('[QUIZ] ⏩ Manual skip - resetting state');
-                // IMPORTANT: Reset revealed BEFORE clearing feedback to prevent race condition
-                setRevealed(false);
-                setFeedbackMessage(null);
-
-                // Find next unanswered question in the quiz array
-                let nextIndex = currentIndex + 1;
-                while (nextIndex < quiz.length && answeredInSessionRef.current.has(quiz[nextIndex].word)) {
-                  console.log('[QUIZ] ⏩ Skipping already answered:', quiz[nextIndex].word);
-                  nextIndex++;
-                }
-
-                if (nextIndex < quiz.length) {
-                  console.log('[QUIZ] ⏩ Skipping to question:', nextIndex);
-                  setCurrentIndex(nextIndex);
-
-                  // Auto-play audio for next question in audio mode
-                  if (quizMode === 'audio') {
-                    setTimeout(() => {
-                      speakChinese(quiz[nextIndex].word);
-                    }, 300);
-                  }
-                } else {
-                  // End of current batch - load more questions
-                  const hasMore = await loadNextBatch();
-                  if (hasMore) {
-                    // Find first unanswered in new batch
-                    nextIndex = currentIndex + 1;
-                    while (nextIndex < quiz.length && answeredInSessionRef.current.has(quiz[nextIndex].word)) {
-                      nextIndex++;
-                    }
-
-                    if (nextIndex < quiz.length) {
-                      setCurrentIndex(nextIndex);
-
-                      // Auto-play audio for next question in audio mode
-                      if (quizMode === 'audio') {
-                        setTimeout(() => {
-                          speakChinese(quiz[nextIndex].word);
-                        }, 300);
-                      }
-                    } else {
-                      // No unanswered items available
-                      finishQuiz(score);
-                    }
-                  } else {
-                    // No more items available, finish quiz
-                    finishQuiz(score);
-                  }
-                }
+                console.log('[QUIZ] Manual skip');
+                await goToNextQuestion(quiz, score);
               };
               skipToNext();
             }}
@@ -1670,6 +1627,17 @@ const QuizScreen = React.memo(() => {
                 <Text style={styles.qualityText}>Perfect</Text>
               </TouchableOpacity>
             </View>
+            {!isSentenceMode && (
+              <View style={styles.skipRow}>
+                <Text style={styles.skipLabel}>I know this, skip for:</Text>
+                {[1, 3, 6].map((m) => (
+                  <TouchableOpacity key={m} style={styles.skipButton} onPress={() => skipWord(m)} accessibilityRole="button"
+                    accessibilityLabel={`I know this, skip for ${m} months`}>
+                    <Text style={styles.skipButtonText}>{m} mo</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
           </View>
           </>
         )}
@@ -1679,6 +1647,10 @@ const QuizScreen = React.memo(() => {
 });
 
 const styles = StyleSheet.create({
+  skipRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 10 },
+  skipLabel: { fontSize: 13, color: '#666' },
+  skipButton: { paddingVertical: 6, paddingHorizontal: 12, borderRadius: 14, borderWidth: 1, borderColor: '#999' },
+  skipButtonText: { fontSize: 13, color: '#333' },
   container: {
     flex: 1,
     backgroundColor: COLORS.lightGray,
