@@ -104,3 +104,19 @@ CREATE TABLE IF NOT EXISTS pump_seen (
   at INTEGER NOT NULL,
   PRIMARY KEY (user_id, sentence_id)
 );
+
+-- "Meaning wrong" / "Not explained well" reports from Daily Sentences and the YouTube extension,
+-- reviewed in batches (scripts/export-meaning-reports.mjs); fixes go into word_edits.
+CREATE TABLE IF NOT EXISTS meaning_reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  word TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  meaning TEXT,
+  sentence TEXT,
+  note TEXT,
+  source TEXT,
+  created_at INTEGER NOT NULL,
+  fixed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS meaning_reports_open ON meaning_reports (fixed, created_at);

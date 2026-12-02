@@ -45,17 +45,43 @@ export default function SentencePump({ onExit }) {
 
   useEffect(() => { load(); }, [load]);
 
-  const card = cards[index];
-  const statusOf = (w, s) => marks[w] || s;
+  // Back button: the last few answered cards. Going back never counts a sentence again; a mark changed
+  // there is saved straight away.
+  const [history, setHistory] = useState([]); // [{ card, marks }], oldest first
+  const [back, setBack] = useState(0); // how many cards back we are; 0 = the current card
+  const viewing = back ? history[history.length - back] : null;
+  const card = viewing ? viewing.card : cards[index];
+  const shownMarks = viewing ? viewing.marks : marks;
+  const statusOf = (w, s) => shownMarks[w] || s;
   // Tapping a word opens its meaning; tapping it again closes it. Status changes only from the panel's buttons.
-  const select = (t) => setSelected((cur) => (cur === t.w ? null : t.w));
-  const setStatus = (w, s) => setMarks((m) => ({ ...m, [w]: s }));
+  const select = (t) => { setReportOpen(false); setSelected((cur) => (cur === t.w ? null : t.w)); };
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reported, setReported] = useState(null); // word just reported
+  const report = async (t, reason) => {
+    try {
+      await api.reportMeaning({ word: t.w, reason, meaning: t.m, sentence: card?.zh, source: 'daily-sentences' });
+      setReported(t.w);
+      setReportOpen(false);
+    } catch {
+      setError('Could not save the report. Try again.');
+    }
+  };
+  const setStatus = (w, s) => {
+    if (!viewing) return setMarks((m) => ({ ...m, [w]: s }));
+    setHistory((h) => h.map((e) => (e === viewing ? { ...e, marks: { ...e.marks, [w]: s } } : e)));
+    setMarks((m) => (m[w] ? { ...m, [w]: s } : m)); // keep the current card's pending mark in step
+    api.setWordStatus(w, s === 'new' ? 'unknown' : s).catch(() => setError('Could not save. Try again.'));
+  };
+  const goBack = () => { setBack((b) => Math.min(history.length, b + 1)); setSelected(null); setRevealed(true); };
+  const goForward = () => { setBack((b) => Math.max(0, b - 1)); setSelected(null); setRevealed(back > 1); };
 
   const next = async () => {
+    if (viewing) return goForward();
     if (!card || saving) return;
     setSaving(true);
     try {
       const data = await api.answerPump({ sentenceId: card.id, target: card.target, kind: card.kind, words: marks });
+      setHistory((h) => [...h, { card, marks }].slice(-20));
       setStats((s) => ({ ...s, done: data.done, newToday: data.newToday }));
       // Statuses set here show on later cards too; a word now known/ignored loses its remaining sentences.
       const rest = cards.slice(index + 1)
@@ -178,12 +204,35 @@ export default function SentencePump({ onExit }) {
                 );
               })}
             </View>
+            {/* Kept out of the way behind ⋯ so it isn't tapped by accident. */}
+            {reported === look.w
+              ? <Text style={styles.reportDone}>Thanks: saved for review.</Text>
+              : reportOpen
+                ? (
+                  <View style={styles.reportRow}>
+                    {[['wrong', 'Meaning wrong'], ['unclear', 'Not explained well']].map(([reason, label]) => (
+                      <Pressable key={reason} onPress={() => report(look, reason)} style={styles.reportBtn} accessibilityRole="button">
+                        <Text style={styles.reportBtnText}>{label}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                )
+                : <Pressable onPress={() => setReportOpen(true)} accessibilityLabel="Report this meaning" hitSlop={8}>
+                    <Text style={styles.reportMore}>⋯</Text>
+                  </Pressable>}
           </View>
         )}
 
-        <Pressable disabled={saving} style={styles.nextBtn} onPress={next}>
-          <Text style={styles.nextText}>Next ▶</Text>
-        </Pressable>
+        <View style={styles.navRow}>
+          <Pressable disabled={back >= history.length} onPress={goBack} accessibilityRole="button" accessibilityLabel="Previous sentence"
+            style={[styles.backBtn, back >= history.length && styles.backBtnOff]}>
+            <Text style={styles.backBtnText}>◀ Back</Text>
+          </Pressable>
+          <Pressable disabled={saving} style={[styles.nextBtn, styles.navNext]} onPress={next}>
+            <Text style={styles.nextText}>{viewing ? 'Forward ▶' : 'Next ▶'}</Text>
+          </Pressable>
+        </View>
+        {viewing && <Text style={styles.hint}>Looking back: this sentence is already counted. Marks you change are saved straight away.</Text>}
         <Text style={styles.hint}>Tap a word for its meaning, then mark it. Purple = not marked, green = known, orange = learning, grey = ignored.</Text>
       </ScrollView>
     </View>
@@ -245,6 +294,16 @@ const styles = StyleSheet.create({
   lookupMeaning: { fontSize: 14, color: COLORS.textMedium, marginTop: 2 },
   nextBtn: { marginTop: 16, backgroundColor: COLORS.primaryGreen, paddingVertical: 14, borderRadius: 10, alignItems: 'center' },
   nextText: { fontSize: 17, fontWeight: '700', color: COLORS.white },
+  navRow: { flexDirection: 'row', gap: 10, alignItems: 'stretch' },
+  reportMore: { alignSelf: 'flex-end', fontSize: 18, color: COLORS.textMedium, paddingHorizontal: 6, marginTop: 6 },
+  reportRow: { flexDirection: 'row', gap: 8, marginTop: 10, flexWrap: 'wrap' },
+  reportBtn: { paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: COLORS.mediumGray },
+  reportBtnText: { fontSize: 13, color: COLORS.textMedium },
+  reportDone: { marginTop: 10, fontSize: 13, color: COLORS.textMedium },
+  navNext: { flex: 1 },
+  backBtn: { marginTop: 16, paddingVertical: 14, paddingHorizontal: 16, borderRadius: 10, borderWidth: 1, borderColor: COLORS.mediumGray, backgroundColor: COLORS.white, alignItems: 'center' },
+  backBtnOff: { opacity: 0.4 },
+  backBtnText: { fontSize: 15, fontWeight: '600', color: COLORS.textMedium },
   hint: { textAlign: 'center', color: COLORS.textLight, fontSize: 12, marginTop: 12 },
   doneTitle: { fontSize: 22, fontWeight: '700', color: COLORS.textDark, textAlign: 'center' },
   doneText: { fontSize: 15, color: COLORS.textMedium, marginTop: 8, textAlign: 'center' },

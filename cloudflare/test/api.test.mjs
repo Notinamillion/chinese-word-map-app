@@ -157,6 +157,13 @@ test('save phrase from YouTube', async () => {
   assert.equal(s.pinyin, 'wǒ xiǎng zhī dào míng tiān shì fǒu huì xià yǔ。');
 });
 
+test('report a wrong or unclear meaning', async () => {
+  const ok = await call('/api/meaning-reports', { word: '会', reason: 'unclear', meaning: 'can', sentence: '我会说中文。', source: 'test' });
+  assert.equal(ok.status, 200);
+  assert.equal((await call('/api/meaning-reports', { word: '会', reason: 'boring' })).status, 400);
+  assert.equal((await call('/api/meaning-reports', { word: 'abc', reason: 'wrong' })).status, 400);
+});
+
 test('CORS: only the extension gets credentialed cross-origin access', async () => {
   const ext = await fetch(BASE + '/api/health', { headers: { origin: 'chrome-extension://abcdef' } });
   assert.equal(ext.headers.get('access-control-allow-origin'), 'chrome-extension://abcdef');

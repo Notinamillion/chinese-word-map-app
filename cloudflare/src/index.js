@@ -3,6 +3,7 @@
 // static files under public/data (see scripts/build-cloudflare-data.mjs) and only the needed files are read.
 import bcrypt from 'bcryptjs';
 import { pinyin } from 'pinyin-pro';
+import { pickSentence, isKnownish } from './pump.js';
 import { bucketOf, DICT_BUCKETS, PUMP_BUCKETS, CHAR_BUCKETS, COMPOUND_BUCKETS } from './buckets.js';
 
 const DAY_MS = 86400000;
@@ -21,7 +22,6 @@ class HttpError extends Error {
 }
 const fail = (status, error, extra = {}) => { throw new HttpError(status, { success: false, error, message: error, ...extra }); };
 const json = (data, status = 200, headers = {}) => Response.json(data, { status, headers });
-const isKnownish = (s) => s === 'known' || s === 'ignored';
 const today = () => new Date().toISOString().slice(0, 10); // shortcut: UTC day, same as the NAS; add a user timezone if it matters
 const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('');
 const b64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)));
@@ -414,6 +414,20 @@ route('POST', '/api/pp/translate-batch', async ({ request, env, body }) => {
   return json({ texts: await translateMany(texts, to) });
 });
 
+// "Meaning wrong" / "Not explained well" from a meaning panel: logged for review, never changes anything itself.
+const REPORT_REASONS = ['wrong', 'unclear'];
+route('POST', '/api/meaning-reports', async ({ request, env, body }) => {
+  const user = await requireUser(request, env);
+  const word = typeof body?.word === 'string' ? body.word.trim() : '';
+  if (!word || word.length > 20 || !HAN.test(word)) fail(400, 'word is required');
+  if (!REPORT_REASONS.includes(body.reason)) fail(400, 'reason must be wrong or unclear');
+  const text = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+  await env.DB.prepare(`INSERT INTO meaning_reports (user_id, word, reason, meaning, sentence, note, source, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(user.id, word, body.reason, text(body.meaning, 500), text(body.sentence, 300),
+    text(body.note, 500), text(body.source, 30), Date.now()).run();
+  return json({ success: true });
+});
+
 // Saved subtitle lines become the user's own sentences.
 route('POST', '/api/pp/phrases', async ({ request, env, body }) => {
   const user = await requireUser(request, env);
@@ -431,25 +445,6 @@ route('POST', '/api/pp/phrases', async ({ request, env, body }) => {
 
 // ----- Daily Sentences -----
 
-function pickSentence(candidates, word, status, exclude) {
-  let best = null;
-  let bestScore = Infinity;
-  for (const s of candidates) {
-    if (exclude.has(s[0])) continue;
-    let unknown = 0;
-    let words = 0;
-    for (const t of s[3]) {
-      if (!Array.isArray(t)) continue;
-      words++;
-      if (t[0] !== word && !isKnownish(status.get(t[0]))) unknown++;
-    }
-    // Few unknown words, but long enough to be real reading.
-    const score = unknown * 4 - Math.min(words, 14) + (s[1].length < 10 ? 20 : 0);
-    if (score < bestScore) { best = s; bestScore = score; }
-  }
-  return best;
-}
-
 route('GET', '/api/pump/next', async ({ request, env, url }) => {
   const user = await requireUser(request, env);
   const limit = Math.min(20, Math.max(1, parseInt(url.searchParams.get('limit'), 10) || 10));
@@ -466,14 +461,11 @@ route('GET', '/api/pump/next', async ({ request, env, url }) => {
   const cards = [];
   const used = new Set();
   let lookups = 0;
-  const add = async (word, kind, times) => {
-    if (used.has(word) || cards.length >= limit || lookups >= 40) return 0; // stay under 50 subrequests
-    used.add(word);
-    lookups++;
-    const candidates = await pumpCandidates(env, word);
+  const deferred = []; // new words whose easiest sentence still has 2+ other unknown words
+  const place = (word, kind, times, candidates) => {
     let added = 0;
     while (added < times && cards.length < limit) {
-      const s = pickSentence(candidates, word, u.status, exclude);
+      const [s] = pickSentence(candidates, word, u.status, exclude);
       if (!s) break;
       exclude.add(s[0]);
       cards.push({
@@ -483,6 +475,18 @@ route('GET', '/api/pump/next', async ({ request, env, url }) => {
       added++;
     }
     return added;
+  };
+  const add = async (word, kind, times, maxUnknown = Infinity) => {
+    if (used.has(word) || cards.length >= limit || lookups >= 40) return 0; // stay under 50 subrequests
+    used.add(word);
+    lookups++;
+    const candidates = await pumpCandidates(env, word);
+    const [, unknown] = pickSentence(candidates, word, u.status, exclude);
+    if (unknown > maxUnknown) {
+      deferred.push({ word, candidates, unknown });
+      return 0;
+    }
+    return place(word, kind, times, candidates);
   };
   const shownToday = (w) => (u.srs.get(w)?.shownDay === day ? u.srs.get(w).reps || 0 : 0);
   const learning = [...u.status].filter(([, s]) => s === 'learning').map(([w]) => w)
@@ -495,7 +499,12 @@ route('GET', '/api/pump/next', async ({ request, env, url }) => {
       if (newLeft <= 0 || cards.length >= limit || lookups >= 40) break;
       const s = u.status.get(w);
       if (s && s !== 'unknown') continue;
-      if (await add(w, 'new', PUMP_PER_WORD)) newLeft--;
+      if (await add(w, 'new', PUMP_PER_WORD, 1.5)) newLeft--; // one new thing per sentence: at most 1 other unknown word
+    }
+    // Not enough easy words: the least hard ones (a beginner knows too little for any sentence to be easy).
+    for (const d of deferred.sort((a, b) => a.unknown - b.unknown)) {
+      if (newLeft <= 0 || cards.length >= limit) break;
+      if (place(d.word, 'new', PUMP_PER_WORD, d.candidates)) newLeft--;
     }
   }
   // Daily goal not met and nothing due: one more sentence each for words you're learning.

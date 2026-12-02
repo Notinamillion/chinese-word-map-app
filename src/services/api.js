@@ -229,6 +229,18 @@ class APIService {
     return response.data;
   }
 
+  // Mark one word known / learning / ignored / unknown (shared with the YouTube extension).
+  async setWordStatus(word, status) {
+    const response = await apiClient.post('/api/pp/words', { word, status });
+    return response.data;
+  }
+
+  // Report a meaning that's wrong or unclear, for review later.
+  async reportMeaning(report) {
+    const response = await apiClient.post('/api/meaning-reports', report);
+    return response.data;
+  }
+
   // Sentences
   async getSentences(char) {
     const response = await apiClient.get(`/api/sentences/${encodeURIComponent(char)}`);
