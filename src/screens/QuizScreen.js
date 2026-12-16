@@ -203,6 +203,8 @@ const QuizScreen = React.memo(() => {
   const [doneBefore, setDoneBefore] = useState(0); // questions answered today before this session
   const answeredInSessionRef = useRef(new Set()); // Track words that passed (quality >= 3)
   const learningQueueRef = useRef([]); // Anki-style learning queue for failed cards
+  const pendingAdvanceRef = useRef(null); // the one move-on for the answer being shown
+  useEffect(() => () => { pendingAdvanceRef.current = null; }, []);
   // learningQueueRef format: [{ word, item, step, cardsUntilReview }, ...]
 
   useEffect(() => {
@@ -884,10 +886,13 @@ const QuizScreen = React.memo(() => {
         score: updatedData.score,
       });
 
-      // Auto-advance after showing feedback
-      setTimeout(() => {
-        const advanceToNext = async () => {
-          console.log('[QUIZ] ⏭️ Auto-advancing - clearing feedback');
+      // Move on once per answer: after 2 seconds or on "Tap to continue", whichever comes first. A timer that
+      // fired after a tap used this answer's old position and put a wrong word over the question on screen.
+      const advanceToNext = async () => {
+          if (pendingAdvanceRef.current !== advanceToNext) return;
+          pendingAdvanceRef.current = null;
+          clearTimeout(timer);
+          console.log('[QUIZ] ⏭️ Advancing - clearing feedback');
 
           // FIX 1: Calculate learning queue insertions BEFORE advancing to prevent card flashing
           // ANKI-STYLE: Decrement learning queue counters and insert due cards
@@ -916,9 +921,9 @@ const QuizScreen = React.memo(() => {
           }
 
           await goToNextQuestion(newQuiz, newScore);
-        };
-        advanceToNext();
-      }, 2000); // Show feedback for 2 seconds
+      };
+      pendingAdvanceRef.current = advanceToNext;
+      const timer = setTimeout(advanceToNext, 2000); // Show feedback for 2 seconds
     } catch (error) {
       console.error('[QUIZ] Error saving quiz result:', error);
     }
@@ -1543,7 +1548,8 @@ const QuizScreen = React.memo(() => {
             onPress={() => {
               const skipToNext = async () => {
                 console.log('[QUIZ] Manual skip');
-                await goToNextQuestion(quiz, score);
+                if (pendingAdvanceRef.current) await pendingAdvanceRef.current();
+                else await goToNextQuestion(quiz, score);
               };
               skipToNext();
             }}
